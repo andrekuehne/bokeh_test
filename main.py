@@ -5,7 +5,20 @@ from bokeh.application import Application
 from bokeh.application.handlers.function import FunctionHandler
 from bokeh.io import curdoc
 from bokeh.layouts import column, gridplot
-from bokeh.models import Button, ColumnDataSource, Div, HoverTool, LabelSet, LinearColorMapper, Slider
+from bokeh.models import (
+    BoxZoomTool,
+    Button,
+    ColumnDataSource,
+    Div,
+    HoverTool,
+    LabelSet,
+    LinearColorMapper,
+    PanTool,
+    ResetTool,
+    SaveTool,
+    Slider,
+    WheelZoomTool,
+)
 from bokeh.palettes import Viridis256
 from bokeh.plotting import figure
 from bokeh.server.server import Server
@@ -13,7 +26,7 @@ from bokeh.server.server import Server
 
 def build_document(doc) -> None:
     width_px = 1001
-    height_px = 181
+    height_px = 91
     contour_stride = 2
     x = np.linspace(-np.pi, np.pi, width_px, dtype=np.float32)
     y = np.linspace(-np.pi, np.pi, height_px, dtype=np.float32)
@@ -144,6 +157,12 @@ def build_document(doc) -> None:
         image = generate_surface(i)
         contour_data, label_data = build_contours_and_labels(image, contour_decimation_slider.value)
 
+        box_zoom = BoxZoomTool(dimensions="both")
+        wheel_zoom = WheelZoomTool()
+        pan_tool = PanTool()
+        reset_tool = ResetTool()
+        save_tool = SaveTool()
+
         source = ColumnDataSource(
             data=dict(
                 image=[image],
@@ -164,11 +183,13 @@ def build_document(doc) -> None:
             width=560,
             height=260,
             title=f"Smooth Surface {i + 1}",
-            tools="pan,wheel_zoom,reset,save",
+            tools=[box_zoom, pan_tool, wheel_zoom, reset_tool, save_tool],
             x_range=(0, width_px),
             y_range=(0, height_px),
             match_aspect=True,
         )
+        plot.toolbar.active_drag = box_zoom
+        plot.toolbar.active_scroll = wheel_zoom
 
         renderer = plot.image(
             source=source,
