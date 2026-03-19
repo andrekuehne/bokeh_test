@@ -1,10 +1,11 @@
 import numpy as np
 from time import perf_counter
+from contourpy import contour_generator
 from bokeh.application import Application
 from bokeh.application.handlers.function import FunctionHandler
 from bokeh.io import curdoc
 from bokeh.layouts import column, gridplot
-from bokeh.models import Button, ColumnDataSource, Div, HoverTool, LinearColorMapper
+from bokeh.models import Button, ColumnDataSource, Div, HoverTool, LabelSet, LinearColorMapper
 from bokeh.palettes import Viridis256
 from bokeh.plotting import figure
 from bokeh.server.server import Server
@@ -17,6 +18,9 @@ def build_document(doc) -> None:
     y = np.linspace(-np.pi, np.pi, height_px, dtype=np.float32)
     xx, yy = np.meshgrid(x, y)
     rng = np.random.default_rng()
+    contour_levels = np.linspace(0.15, 0.85, 6, dtype=np.float32)
+    x_coords = np.arange(width_px, dtype=np.float32)
+    y_coords = np.arange(height_px, dtype=np.float32)
 
     def normalize(values: np.ndarray) -> np.ndarray:
         vmin = float(values.min())
@@ -30,6 +34,13 @@ def build_document(doc) -> None:
         phase_y = rng.uniform(0, 2 * np.pi)
         freq_x = rng.uniform(0.5, 2.0)
         freq_y = rng.uniform(0.5, 2.0)
+        smooth_modulation = (
+            0.06 * np.sin(rng.uniform(0.25, 0.7) * xx + rng.uniform(0, 2 * np.pi))
+            + 0.05 * np.cos(rng.uniform(0.25, 0.8) * yy + rng.uniform(0, 2 * np.pi))
+            + 0.04
+            * np.sin(rng.uniform(0.2, 0.6) * xx + rng.uniform(0, 2 * np.pi))
+            * np.cos(rng.uniform(0.2, 0.6) * yy + rng.uniform(0, 2 * np.pi))
+        )
 
         if surface_kind == 0:
             values = np.sin(freq_x * xx + phase_x) * np.cos(freq_y * yy + phase_y)
@@ -62,24 +73,66 @@ def build_document(doc) -> None:
             checker = np.cos(freq_x * xx + phase_x) * np.cos(freq_y * yy + phase_y)
             values = envelope * checker
 
-        values += 0.03 * rng.standard_normal(size=values.shape)
+        values += smooth_modulation
         return normalize(values)
+
+    def build_contours_and_labels(image: np.ndarray) -> tuple[dict[str, list], dict[str, list]]:
+        generator = contour_generator(x=x_coords, y=y_coords, z=image)
+
+        contour_xs: list[list[float]] = []
+        contour_ys: list[list[float]] = []
+        label_x: list[float] = []
+        label_y: list[float] = []
+        label_text: list[str] = []
+
+        for level in contour_levels:
+            lines = generator.lines(float(level))
+            if not lines:
+                continue
+
+            longest = max(lines, key=lambda line: line.shape[0])
+            if longest.shape[0] > 0:
+                mid = longest[longest.shape[0] // 2]
+                label_x.append(float(mid[0]))
+                label_y.append(float(mid[1]))
+                label_text.append(f"{float(level):.2f}")
+
+            for line in lines:
+                if line.shape[0] < 2:
+                    continue
+                contour_xs.append(line[:, 0].astype(float).tolist())
+                contour_ys.append(line[:, 1].astype(float).tolist())
+
+        return (
+            {"xs": contour_xs, "ys": contour_ys},
+            {"x": label_x, "y": label_y, "text": label_text},
+        )
 
     color_mapper = LinearColorMapper(palette=Viridis256, low=0, high=1)
 
     sources: list[ColumnDataSource] = []
+    contour_sources: list[ColumnDataSource] = []
+    contour_label_sources: list[ColumnDataSource] = []
     plots = []
     for i in range(8):
+        image = generate_surface(i)
+        contour_data, label_data = build_contours_and_labels(image)
+
         source = ColumnDataSource(
             data=dict(
-                image=[generate_surface(i)],
+                image=[image],
                 x=[0],
                 y=[0],
                 dw=[width_px],
                 dh=[height_px],
             )
         )
+        contour_source = ColumnDataSource(data=contour_data)
+        contour_label_source = ColumnDataSource(data=label_data)
+
         sources.append(source)
+        contour_sources.append(contour_source)
+        contour_label_sources.append(contour_label_source)
 
         plot = figure(
             width=560,
@@ -106,6 +159,30 @@ def build_document(doc) -> None:
             tooltips=[("x", "$x{0}"), ("y", "$y{0}"), ("value", "@image")],
         )
         plot.add_tools(hover)
+
+        plot.multi_line(
+            xs="xs",
+            ys="ys",
+            source=contour_source,
+            line_color="white",
+            line_width=1.2,
+            line_alpha=0.9,
+        )
+        contour_labels = LabelSet(
+            x="x",
+            y="y",
+            text="text",
+            source=contour_label_source,
+            text_color="white",
+            text_font_size="8pt",
+            text_font_style="bold",
+            text_align="center",
+            text_baseline="middle",
+            background_fill_color="black",
+            background_fill_alpha=0.28,
+            border_line_color=None,
+        )
+        plot.add_layout(contour_labels)
         plots.append(plot)
 
     button = Button(label="Regenerate all surfaces", button_type="primary")
@@ -113,15 +190,20 @@ def build_document(doc) -> None:
 
     def replace_images() -> None:
         callback_start = perf_counter()
-        compute_times_ms: list[float] = []
-        replace_times_ms: list[float] = []
+        image_times_ms: list[float] = []
+        contour_times_ms: list[float] = []
+        dispatch_times_ms: list[float] = []
 
         for i, source in enumerate(sources):
-            compute_start = perf_counter()
+            image_start = perf_counter()
             image = generate_surface(i)
-            compute_times_ms.append((perf_counter() - compute_start) * 1000.0)
+            image_times_ms.append((perf_counter() - image_start) * 1000.0)
 
-            replace_start = perf_counter()
+            contour_start = perf_counter()
+            contour_data, label_data = build_contours_and_labels(image)
+            contour_times_ms.append((perf_counter() - contour_start) * 1000.0)
+
+            dispatch_start = perf_counter()
             source.data = {
                 "image": [image],
                 "x": [0],
@@ -129,17 +211,21 @@ def build_document(doc) -> None:
                 "dw": [width_px],
                 "dh": [height_px],
             }
-            replace_times_ms.append((perf_counter() - replace_start) * 1000.0)
+            contour_sources[i].data = contour_data
+            contour_label_sources[i].data = label_data
+            dispatch_times_ms.append((perf_counter() - dispatch_start) * 1000.0)
 
         total_ms = (perf_counter() - callback_start) * 1000.0
-        compute_total_ms = float(sum(compute_times_ms))
-        replace_total_ms = float(sum(replace_times_ms))
+        image_total_ms = float(sum(image_times_ms))
+        contour_total_ms = float(sum(contour_times_ms))
+        dispatch_total_ms = float(sum(dispatch_times_ms))
 
         timing_div.text = (
             f"Timing (ms) — total callback: {total_ms:.2f}, "
-            f"compute total: {compute_total_ms:.2f} (avg {np.mean(compute_times_ms):.2f}/image), "
-            f"replace/dispatch total: {replace_total_ms:.2f} (avg {np.mean(replace_times_ms):.2f}/image), "
-            f"other overhead: {max(total_ms - compute_total_ms - replace_total_ms, 0.0):.2f}"
+            f"image total: {image_total_ms:.2f} (avg {np.mean(image_times_ms):.2f}/image), "
+            f"contours total: {contour_total_ms:.2f} (avg {np.mean(contour_times_ms):.2f}/image), "
+            f"dispatch total: {dispatch_total_ms:.2f} (avg {np.mean(dispatch_times_ms):.2f}/image), "
+            f"other overhead: {max(total_ms - image_total_ms - contour_total_ms - dispatch_total_ms, 0.0):.2f}"
         )
 
     button.on_click(replace_images)
