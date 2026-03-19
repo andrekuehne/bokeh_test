@@ -5,7 +5,7 @@ from bokeh.application import Application
 from bokeh.application.handlers.function import FunctionHandler
 from bokeh.io import curdoc
 from bokeh.layouts import column, gridplot
-from bokeh.models import Button, ColumnDataSource, Div, HoverTool, LabelSet, LinearColorMapper
+from bokeh.models import Button, ColumnDataSource, Div, HoverTool, LabelSet, LinearColorMapper, Slider
 from bokeh.palettes import Viridis256
 from bokeh.plotting import figure
 from bokeh.server.server import Server
@@ -14,6 +14,7 @@ from bokeh.server.server import Server
 def build_document(doc) -> None:
     width_px = 1001
     height_px = 181
+    contour_stride = 2
     x = np.linspace(-np.pi, np.pi, width_px, dtype=np.float32)
     y = np.linspace(-np.pi, np.pi, height_px, dtype=np.float32)
     xx, yy = np.meshgrid(x, y)
@@ -21,6 +22,8 @@ def build_document(doc) -> None:
     contour_levels = np.linspace(0.15, 0.85, 6, dtype=np.float32)
     x_coords = np.arange(width_px, dtype=np.float32)
     y_coords = np.arange(height_px, dtype=np.float32)
+    contour_x_coords = x_coords[::contour_stride]
+    contour_y_coords = y_coords[::contour_stride]
 
     def normalize(values: np.ndarray) -> np.ndarray:
         vmin = float(values.min())
@@ -76,8 +79,22 @@ def build_document(doc) -> None:
         values += smooth_modulation
         return normalize(values)
 
-    def build_contours_and_labels(image: np.ndarray) -> tuple[dict[str, list], dict[str, list]]:
-        generator = contour_generator(x=x_coords, y=y_coords, z=image)
+    def decimate_line(line: np.ndarray, vertex_stride: int) -> np.ndarray:
+        if vertex_stride <= 1 or line.shape[0] <= 2:
+            return line
+
+        decimated = line[::vertex_stride]
+        if decimated.shape[0] == 0:
+            return line
+        if not np.array_equal(decimated[-1], line[-1]):
+            decimated = np.vstack((decimated, line[-1]))
+        if decimated.shape[0] < 2:
+            return line[[0, -1]]
+        return decimated
+
+    def build_contours_and_labels(image: np.ndarray, vertex_stride: int) -> tuple[dict[str, list], dict[str, list]]:
+        contour_image = image[::contour_stride, ::contour_stride]
+        generator = contour_generator(x=contour_x_coords, y=contour_y_coords, z=contour_image)
 
         contour_xs: list[list[float]] = []
         contour_ys: list[list[float]] = []
@@ -100,8 +117,9 @@ def build_document(doc) -> None:
             for line in lines:
                 if line.shape[0] < 2:
                     continue
-                contour_xs.append(line[:, 0].astype(float).tolist())
-                contour_ys.append(line[:, 1].astype(float).tolist())
+                decimated = decimate_line(line, vertex_stride)
+                contour_xs.append(decimated[:, 0].astype(float).tolist())
+                contour_ys.append(decimated[:, 1].astype(float).tolist())
 
         return (
             {"xs": contour_xs, "ys": contour_ys},
@@ -114,9 +132,17 @@ def build_document(doc) -> None:
     contour_sources: list[ColumnDataSource] = []
     contour_label_sources: list[ColumnDataSource] = []
     plots = []
+    contour_decimation_slider = Slider(
+        title="Contour Decimation Stride",
+        start=1,
+        end=12,
+        value=1,
+        step=1,
+        width=320,
+    )
     for i in range(8):
         image = generate_surface(i)
-        contour_data, label_data = build_contours_and_labels(image)
+        contour_data, label_data = build_contours_and_labels(image, contour_decimation_slider.value)
 
         source = ColumnDataSource(
             data=dict(
@@ -188,6 +214,22 @@ def build_document(doc) -> None:
     button = Button(label="Regenerate all surfaces", button_type="primary")
     timing_div = Div(text="Timing: click the button to measure update costs.")
 
+    def refresh_contours_from_current_images(vertex_stride: int) -> float:
+        contour_refresh_start = perf_counter()
+        for i, source in enumerate(sources):
+            image = source.data["image"][0]
+            contour_data, label_data = build_contours_and_labels(image, vertex_stride)
+            contour_sources[i].data = contour_data
+            contour_label_sources[i].data = label_data
+        return (perf_counter() - contour_refresh_start) * 1000.0
+
+    def update_contour_decimation(attr: str, old: int, new: int) -> None:
+        refresh_ms = refresh_contours_from_current_images(new)
+        timing_div.text = (
+            f"Contour refresh (ms) — decimation stride: {new}, "
+            f"refresh total: {refresh_ms:.2f}"
+        )
+
     def replace_images() -> None:
         callback_start = perf_counter()
         image_times_ms: list[float] = []
@@ -200,7 +242,7 @@ def build_document(doc) -> None:
             image_times_ms.append((perf_counter() - image_start) * 1000.0)
 
             contour_start = perf_counter()
-            contour_data, label_data = build_contours_and_labels(image)
+            contour_data, label_data = build_contours_and_labels(image, contour_decimation_slider.value)
             contour_times_ms.append((perf_counter() - contour_start) * 1000.0)
 
             dispatch_start = perf_counter()
@@ -229,8 +271,9 @@ def build_document(doc) -> None:
         )
 
     button.on_click(replace_images)
+    contour_decimation_slider.on_change("value", update_contour_decimation)
     grid = gridplot([plots[i : i + 2] for i in range(0, 8, 2)])
-    doc.add_root(column(button, timing_div, grid))
+    doc.add_root(column(button, contour_decimation_slider, timing_div, grid))
     doc.title = "Bokeh Performance Test"
 
 
