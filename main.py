@@ -9,6 +9,7 @@ from bokeh.models import (
     BoxZoomTool,
     Button,
     ColumnDataSource,
+    CustomJSHover,
     Div,
     HoverTool,
     LabelSet,
@@ -38,12 +39,12 @@ def build_document(doc) -> None:
     contour_x_coords = x_coords[::contour_stride]
     contour_y_coords = y_coords[::contour_stride]
 
-    def normalize(values: np.ndarray) -> np.ndarray:
+    def normalize(values: np.ndarray) -> tuple[np.ndarray, float, float]:
         vmin = float(values.min())
         vmax = float(values.max())
         if vmax - vmin < 1e-6:
-            return np.zeros_like(values, dtype=np.float32)
-        return ((values - vmin) / (vmax - vmin)).astype(np.float32)
+            return np.zeros_like(values, dtype=np.float32), vmin, vmax
+        return ((values - vmin) / (vmax - vmin)).astype(np.float32), vmin, vmax
 
     def generate_surface(surface_kind: int) -> np.ndarray:
         phase_x = rng.uniform(0, 2 * np.pi)
@@ -139,7 +140,7 @@ def build_document(doc) -> None:
             {"x": label_x, "y": label_y, "text": label_text},
         )
 
-    color_mapper = LinearColorMapper(palette=Viridis256, low=0, high=1)
+    color_mapper = LinearColorMapper(palette=Viridis256, low=0, high=255)
 
     sources: list[ColumnDataSource] = []
     contour_sources: list[ColumnDataSource] = []
@@ -154,7 +155,7 @@ def build_document(doc) -> None:
         width=320,
     )
     for i in range(8):
-        image = generate_surface(i)
+        image, vmin, vmax = generate_surface(i)
         contour_data, label_data = build_contours_and_labels(image, contour_decimation_slider.value)
 
         box_zoom = BoxZoomTool(dimensions="both")
@@ -165,11 +166,13 @@ def build_document(doc) -> None:
 
         source = ColumnDataSource(
             data=dict(
-                image=[image],
+                image=[(image * 255).astype(np.uint8)],
                 x=[0],
                 y=[0],
                 dw=[width_px],
                 dh=[height_px],
+                vmin=[vmin],
+                vmax=[vmax],
             )
         )
         contour_source = ColumnDataSource(data=contour_data)
@@ -187,6 +190,8 @@ def build_document(doc) -> None:
             x_range=(0, width_px),
             y_range=(0, height_px),
             match_aspect=True,
+            output_backend="webgl",
+            lod_threshold=250,
         )
         plot.toolbar.active_drag = box_zoom
         plot.toolbar.active_scroll = wheel_zoom
@@ -201,9 +206,20 @@ def build_document(doc) -> None:
             color_mapper=color_mapper,
         )
 
+        value_hover = CustomJSHover(
+            args=dict(source=source),
+            code="""
+                const vmin = source.data['vmin'][0];
+                const vmax = source.data['vmax'][0];
+                const scaled = vmin + (value / 255.0) * (vmax - vmin);
+                return scaled.toFixed(4);
+            """,
+        )
         hover = HoverTool(
             renderers=[renderer],
-            tooltips=[("x", "$x{0}"), ("y", "$y{0}"), ("value", "@image")],
+            tooltips=[("x", "$x{0}"), ("y", "$y{0}"), ("value", "@image{custom}")],
+            formatters={"@image": value_hover},
+            visible=True,
         )
         plot.add_tools(hover)
 
@@ -238,18 +254,20 @@ def build_document(doc) -> None:
     def refresh_contours_from_current_images(vertex_stride: int) -> float:
         contour_refresh_start = perf_counter()
         for i, source in enumerate(sources):
-            image = source.data["image"][0]
+            image = source.data["image"][0].astype(np.float32) / 255.0
             contour_data, label_data = build_contours_and_labels(image, vertex_stride)
             contour_sources[i].data = contour_data
             contour_label_sources[i].data = label_data
         return (perf_counter() - contour_refresh_start) * 1000.0
 
     def update_contour_decimation(attr: str, old: int, new: int) -> None:
+        doc.hold("combine")
         refresh_ms = refresh_contours_from_current_images(new)
         timing_div.text = (
             f"Contour refresh (ms) — decimation stride: {new}, "
             f"refresh total: {refresh_ms:.2f}"
         )
+        doc.unhold()
 
     def replace_images() -> None:
         callback_start = perf_counter()
@@ -257,9 +275,10 @@ def build_document(doc) -> None:
         contour_times_ms: list[float] = []
         dispatch_times_ms: list[float] = []
 
+        doc.hold("combine")
         for i, source in enumerate(sources):
             image_start = perf_counter()
-            image = generate_surface(i)
+            image, vmin, vmax = generate_surface(i)
             image_times_ms.append((perf_counter() - image_start) * 1000.0)
 
             contour_start = perf_counter()
@@ -268,11 +287,13 @@ def build_document(doc) -> None:
 
             dispatch_start = perf_counter()
             source.data = {
-                "image": [image],
+                "image": [(image * 255).astype(np.uint8)],
                 "x": [0],
                 "y": [0],
                 "dw": [width_px],
                 "dh": [height_px],
+                "vmin": [vmin],
+                "vmax": [vmax],
             }
             contour_sources[i].data = contour_data
             contour_label_sources[i].data = label_data
@@ -290,6 +311,7 @@ def build_document(doc) -> None:
             f"dispatch total: {dispatch_total_ms:.2f} (avg {np.mean(dispatch_times_ms):.2f}/image), "
             f"other overhead: {max(total_ms - image_total_ms - contour_total_ms - dispatch_total_ms, 0.0):.2f}"
         )
+        doc.unhold()
 
     button.on_click(replace_images)
     contour_decimation_slider.on_change("value", update_contour_decimation)
